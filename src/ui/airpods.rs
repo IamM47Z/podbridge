@@ -159,12 +159,11 @@ fn listening_mode_section<'a>(
                             let aacp_manager = aacp_manager.clone();
                             move |selected_mode| {
                                 let aacp_manager = aacp_manager.clone();
-                                let selected_mode_c = selected_mode.clone();
                                 run_async_in_thread(async move {
                                     aacp_manager
                                         .send_control_command(
                                             ControlCommandIdentifiers::ListeningMode,
-                                            &[selected_mode_c.to_byte()],
+                                            &[selected_mode.to_byte()],
                                         )
                                         .await
                                         .unwrap_or_else(|e| {
@@ -174,9 +173,12 @@ fn listening_mode_section<'a>(
                                             )
                                         });
                                 });
-                                let mut state = state_clone.clone();
-                                state.noise_control_mode = selected_mode.clone();
-                                Message::StateChanged(mac.to_string(), DeviceState::AirPods(state))
+                                // The AirPods may refuse or pick another mode.
+                                // The shown mode changes only when they report it.
+                                Message::StateChanged(
+                                    mac.to_string(),
+                                    DeviceState::AirPods(state_clone.clone()),
+                                )
                             }
                         },
                     )
