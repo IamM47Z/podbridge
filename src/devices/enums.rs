@@ -92,6 +92,10 @@ impl AirPodsState {
     /// Record a setting the AirPods reported or the user chose. Returns false
     /// for a setting this state does not keep this way.
     pub fn record_setting(&mut self, identifier: ControlCommandIdentifiers, value: &[u8]) -> bool {
+        if identifier == ControlCommandIdentifiers::AllowOffOption {
+            self.allow_off_mode = controls::is_on(value);
+            return true;
+        }
         let slot = match identifier {
             ControlCommandIdentifiers::AutoAncStrength => &mut self.adaptive_strength,
             ControlCommandIdentifiers::OneBudAncMode => &mut self.one_bud_anc,
@@ -291,6 +295,24 @@ mod tests {
         state.fill_unreported(&[], &HashMap::new());
         assert_eq!(state.ear_detection, Some(0x01));
         assert_eq!(state.mic_mode, Some(0x00));
+    }
+
+    #[test]
+    fn the_off_option_follows_a_recorded_value() {
+        let mut state = airpods_state();
+        assert!(state.record_setting(ControlCommandIdentifiers::AllowOffOption, &[0x01]));
+        assert!(state.allow_off_mode);
+        assert!(state.record_setting(ControlCommandIdentifiers::AllowOffOption, &[0x02]));
+        assert!(!state.allow_off_mode);
+    }
+
+    #[test]
+    fn an_unreported_off_option_shows_the_stored_choice_else_off() {
+        let mut state = airpods_state();
+        state.fill_unreported(&[], &HashMap::new());
+        assert!(!state.allow_off_mode);
+        state.fill_unreported(&[], &HashMap::from([(0x34, 0x01)]));
+        assert!(state.allow_off_mode);
     }
 
     #[test]

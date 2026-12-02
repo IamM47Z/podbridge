@@ -75,6 +75,10 @@ impl App {
     ) -> Task<Message> {
         if let Some(DeviceState::AirPods(state)) = self.device_states.get_mut(&mac) {
             state.record_setting(identifier, &[value]);
+            if identifier == ControlCommandIdentifiers::AllowOffOption {
+                state.noise_control_state =
+                    combo_box::State::new(noise_control_modes(state.allow_off_mode));
+            }
         }
         if controls::stored_default(identifier).is_some() {
             crate::utils::AppSettings::update(|s| {
