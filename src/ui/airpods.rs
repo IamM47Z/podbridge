@@ -44,7 +44,7 @@ pub fn airpods_view<'a>(
             audio_section(mac, state, &aacp_manager, pause_convo).into()
         })),
         Some(collapsible(Section::PressAndHold, expanded, || {
-            press_and_hold_section(mac, state, &aacp_manager).into()
+            press_and_hold_section(mac, state).into()
         })),
         (!accessibility.is_empty()).then(|| {
             collapsible(Section::Accessibility, expanded, || {
@@ -291,14 +291,10 @@ fn audio_section<'a>(
 }
 
 /// Which modes a press and hold cycles through, and whether Off is one.
-fn press_and_hold_section<'a>(
-    mac: &str,
-    state: &'a AirPodsState,
-    aacp_manager: &Arc<AACPManager>,
-) -> Column<'a, Message> {
+fn press_and_hold_section<'a>(mac: &str, state: &'a AirPodsState) -> Column<'a, Message> {
     let rows = [
         press_and_hold_row(mac, state),
-        Some(off_listening_mode_row(mac, state, aacp_manager).into()),
+        Some(off_listening_mode_row(mac, state).into()),
     ];
     divided(rows.into_iter().flatten().collect())
 }
@@ -371,32 +367,17 @@ fn conversation_awareness_row<'a>(
     )
 }
 
-fn off_listening_mode_row<'a>(
-    mac: &str,
-    state: &'a AirPodsState,
-    aacp_manager: &Arc<AACPManager>,
-) -> Row<'a, Message> {
-    let aacp_manager_olm = aacp_manager.clone();
+fn off_listening_mode_row<'a>(mac: &str, state: &AirPodsState) -> Row<'a, Message> {
     let mac = mac.to_string();
     toggle_row(
         "Off Listening Mode",
         "When this is on, AirPods listening modes will include an Off option. Loud sound levels are not reduced when listening mode is set to Off.",
-        toggler(state.allow_off_mode).on_toggle(move |is_enabled| {
-            let aacp_manager = aacp_manager_olm.clone();
-            run_async_in_thread(async move {
-                aacp_manager
-                    .send_control_command(
-                        ControlCommandIdentifiers::AllowOffOption,
-                        if is_enabled { &[0x01] } else { &[0x02] },
-                    )
-                    .await
-                    .unwrap_or_else(|e| {
-                        log::error!("Failed to send Off Listening Mode command: {}", e)
-                    });
-            });
-            let mut state = state.clone();
-            state.allow_off_mode = is_enabled;
-            Message::StateChanged(mac.to_string(), DeviceState::AirPods(state))
+        toggler(state.allow_off_mode).on_toggle(move |on| {
+            Message::ControlChanged(
+                mac.clone(),
+                ControlCommandIdentifiers::AllowOffOption,
+                controls::toggle_value(on),
+            )
         }),
         8,
     )
