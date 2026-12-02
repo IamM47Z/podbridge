@@ -445,7 +445,12 @@ impl AACPManager {
         self.connected.send_replace(true);
         let mut tasks = self.tasks.lock().await;
         tasks.spawn(recv_thread(manager_clone, seq_packet.clone()));
-        tasks.spawn(send_thread(rx, seq_packet, self.sent_all.clone()));
+        tasks.spawn(send_thread(
+            rx,
+            seq_packet,
+            self.sent_all.clone(),
+            self.connected.clone(),
+        ));
         true
     }
 
@@ -968,7 +973,12 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
     manager.disarm_hires_mic().await;
 }
 
-async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>, done: Arc<Notify>) {
+async fn send_thread(
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    sp: Arc<SeqPacket>,
+    done: Arc<Notify>,
+    connected: Arc<watch::Sender<bool>>,
+) {
     'queue: while let Some(data) = rx.recv().await {
         let mut attempts = 0;
         loop {
@@ -983,6 +993,10 @@ async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>, done: 
                 }
                 Err(e) => {
                     error!("Failed to send data: {}", e);
+                    // Ending here closes the queue: every later send fails. The
+                    // reader can stay blocked on the dead socket and never mark
+                    // the link down, so a setup would count it as up.
+                    connected.send_replace(false);
                     break 'queue;
                 }
             }
@@ -1337,6 +1351,32 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), manager.flush())
             .await
             .expect("nothing queued");
+    }
+
+    /// A failed send ends send_thread and closes its queue, so the link must
+    /// read as down: the reader can stay blocked on the dead socket.
+    #[tokio::test]
+    async fn a_failed_send_marks_the_link_down() {
+        use super::*;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixDatagram;
+        // A datagram pair stands in for the L2CAP socket: once the peer is
+        // gone, a send fails.
+        let (ours, theirs) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        // SAFETY: a valid, non-blocking socket this test owns.
+        let sp = unsafe { SeqPacket::from_raw_fd(ours.into_raw_fd()) }.unwrap();
+        drop(theirs);
+        let connected = Arc::new(watch::channel(true).0);
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(vec![0x01]).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            send_thread(rx, Arc::new(sp), Arc::new(Notify::new()), connected.clone()),
+        )
+        .await
+        .expect("send_thread ends on a send error");
+        assert!(!*connected.borrow());
     }
 
     #[tokio::test]

@@ -638,13 +638,15 @@ async fn close_stale_link(
         .await
         .get(mac)
         .and_then(|m| m.get_aacp());
-    if let Some(old) = old
-        && old.is_connected()
-    {
-        info!(
-            "{} connected again while the old AACP link looked alive; closing it",
-            mac
-        );
+    if let Some(old) = old {
+        if old.is_connected() {
+            info!(
+                "{} connected again while the old AACP link looked alive; closing it",
+                mac
+            );
+        }
+        // A link whose send side died reads as down, but its reader and hi-res
+        // mic may still run; closing one that has ended does no harm.
         old.close().await;
     }
 }
