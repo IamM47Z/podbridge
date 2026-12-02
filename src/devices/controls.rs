@@ -77,16 +77,19 @@ pub fn find_choice(choices: &[Choice], value: u8) -> Choice {
 }
 
 /// Settings some AirPods never report, such as AirPods Pro 3 (A3064) with
-/// ear detection (0x0A) and the microphone (0x01). podbridge stores the choice
-/// per device and sends it again on each connect, like the press-and-hold
-/// modes. The stored choice wins over the AirPods' own value at connect.
-/// Until there is a report or a choice, the page shows the Android client's
-/// default. Ear detection is on, as its "automatic_ear_detection" preference
-/// defaults to true. The microphone is automatic, as it reads a missing 0x01
-/// as 0x00.
-pub const STORED: [(ControlCommandIdentifiers, u8); 2] = [
+/// ear detection (0x0A), the microphone (0x01) and the Off listening mode
+/// option (0x34). podbridge stores the choice per device and sends it again
+/// on each connect, like the press-and-hold modes. The stored choice wins over
+/// the AirPods' own value at connect. Until there is a report or a choice,
+/// the page shows a default: the Android client's for ear detection and the
+/// microphone, podbridge's own for the Off option. Ear detection is on, as
+/// its "automatic_ear_detection" preference defaults to true. The microphone
+/// is automatic, as it reads a missing 0x01 as 0x00. The Off option is off,
+/// as podbridge has always shown it.
+pub const STORED: [(ControlCommandIdentifiers, u8); 3] = [
     (ControlCommandIdentifiers::EarDetectionConfig, ON),
     (ControlCommandIdentifiers::MicMode, 0x00),
+    (ControlCommandIdentifiers::AllowOffOption, OFF),
 ];
 
 /// The default of a setting podbridge stores; None for any other setting.
@@ -165,6 +168,10 @@ mod tests {
             Some(0x00)
         );
         assert_eq!(find_choice(&MIC_MODES, 0x00).name, "Automatic");
+        assert_eq!(
+            stored_default(ControlCommandIdentifiers::AllowOffOption),
+            Some(OFF)
+        );
     }
 
     #[test]
