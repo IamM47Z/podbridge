@@ -243,6 +243,12 @@ impl VirtualMic {
         );
         Some(VirtualMic { module })
     }
+
+    /// The virtual mic an earlier run left loaded, whatever its name.
+    pub fn leftover() -> Option<VirtualMic> {
+        let (module, _) = our_modules().into_iter().next()?;
+        Some(VirtualMic { module })
+    }
 }
 
 impl Drop for VirtualMic {
@@ -574,17 +580,6 @@ fn our_modules() -> Vec<(u32, String)> {
     found.borrow().clone()
 }
 
-/// Whether a hi-res mic module is loaded, e.g. one left by an earlier run.
-pub fn leftover_module() -> bool {
-    !our_modules().is_empty()
-}
-
-/// Unload every hi-res mic module and its FIFO.
-pub fn unload_leftover() {
-    unload_stale_modules();
-    let _ = std::fs::remove_file(fifo_path());
-}
-
 fn unload_stale_modules() {
     for (index, _) in our_modules() {
         warn!("[pw] unloading stale hi-res module {}", index);
@@ -620,9 +615,12 @@ pub struct Recorder {
 
 /// All real recorders (level meters excluded) with the index of their source.
 fn list_recorders() -> Vec<(Recorder, u32)> {
-    let Some((mut mainloop, context)) = connect() else {
-        return Vec::new();
-    };
+    query_recorders().unwrap_or_default()
+}
+
+/// list_recorders, or None if the sound server doesn't answer.
+fn query_recorders() -> Option<Vec<(Recorder, u32)>> {
+    let (mut mainloop, context) = connect()?;
     let found: Rc<RefCell<Vec<(Recorder, u32)>>> = Rc::new(RefCell::new(Vec::new()));
     let op = context.introspect().get_source_output_info_list({
         let found = found.clone();
@@ -644,10 +642,10 @@ fn list_recorders() -> Vec<(Recorder, u32)> {
             }
         }
     });
-    wait_op(&mut mainloop, &op);
+    let done = wait_op(&mut mainloop, &op);
     drop(op);
     mainloop.quit(Retval(0));
-    found.borrow().clone()
+    done.then(|| found.borrow().clone())
 }
 
 /// Real recorders on a source (level meters excluded).
@@ -665,6 +663,18 @@ pub fn recorders_on(source: &str) -> Vec<Recorder> {
 /// True if any app records from any microphone.
 pub fn any_recorder() -> bool {
     !list_recorders().is_empty()
+}
+
+/// Names of the apps that record from any microphone, each once, or None if the
+/// sound server doesn't answer.
+pub fn recording_apps() -> Option<Vec<String>> {
+    let mut apps: Vec<String> = query_recorders()?
+        .into_iter()
+        .map(|(r, _)| r.app.unwrap_or_else(|| "unknown".to_string()))
+        .collect();
+    apps.sort();
+    apps.dedup();
+    Some(apps)
 }
 
 /// Name of the current default source.

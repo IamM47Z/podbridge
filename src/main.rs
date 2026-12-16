@@ -499,7 +499,11 @@ async fn setup_connected_airpods(adapter: &bluer::Adapter, backend: &Backend) {
         Ok(device) => device,
         Err(_) => {
             info!("No connected AirPods found.");
-            let _ = tokio::task::spawn_blocking(crate::audio::hires_mic::remove_leftover_mic).await;
+            let runtime = tokio::runtime::Handle::current();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::audio::hires_mic::release_leftover_mic(&runtime)
+            })
+            .await;
             return;
         }
     };
