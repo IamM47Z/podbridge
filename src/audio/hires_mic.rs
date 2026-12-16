@@ -955,6 +955,15 @@ impl Parked {
     }
 }
 
+/// Whether unparking makes ours the default again: not if the user picked
+/// another microphone meanwhile. Ours may be the default already, by falling
+/// back to it; it is still set then, or the microphone parking chose stays the
+/// saved one and takes over once it is plugged in again.
+fn takes_default_back(parked: &Parked, default: Option<&str>) -> bool {
+    parked.default_set.is_some()
+        && (default == parked.default_set.as_deref() || default == Some(output::SOURCE_NAME))
+}
+
 /// When the mic of AirPods that stay gone may be unloaded: at once if nothing
 /// records, else once nothing has recorded for RECORDER_GONE_GRACE (apps close
 /// and reopen their stream).
@@ -1053,8 +1062,8 @@ fn park() -> Parked {
 /// Undo park(): restore our mic as the default (unless the user picked another
 /// one meanwhile) and move the apps that were moved back. Blocking.
 fn unpark(parked: &Parked) {
-    if let Some(fallback) = &parked.default_set {
-        if output::default_source().as_deref() == Some(fallback.as_str()) {
+    if parked.default_set.is_some() {
+        if takes_default_back(parked, output::default_source().as_deref()) {
             if output::set_default_source(output::SOURCE_NAME) {
                 info!("[hires] AirPods mic back; it's the default microphone again");
             }
@@ -1525,10 +1534,20 @@ fn spawn_decode_thread(
 mod tests {
     use super::{
         CaptureAction, Parked, RECORDER_GONE_GRACE, Removal, capture_action, carried_over,
-        monitor_stays,
+        monitor_stays, takes_default_back,
     };
-    use crate::audio::output::Recorder;
+    use crate::audio::output::{Recorder, SOURCE_NAME};
     use std::time::{Duration, Instant};
+
+    const WEBCAM: &str = "alsa_input.usb-webcam.analog-stereo";
+    const HEADSET: &str = "alsa_input.usb-headset.mono-fallback";
+
+    fn parked_to(mic: Option<&str>) -> Parked {
+        Parked {
+            default_set: mic.map(str::to_string),
+            moved: Vec::new(),
+        }
+    }
 
     #[test]
     fn the_monitor_stays_while_it_has_something_to_do() {
@@ -1565,6 +1584,20 @@ mod tests {
         assert!(!removal.due(true, start + RECORDER_GONE_GRACE / 2));
         assert!(!removal.due(false, start + RECORDER_GONE_GRACE));
         assert!(removal.due(false, start + RECORDER_GONE_GRACE * 2));
+    }
+
+    #[test]
+    fn unparking_takes_the_default_back_unless_the_user_picked_another() {
+        let parked = parked_to(Some(WEBCAM));
+        assert!(takes_default_back(&parked, Some(WEBCAM)));
+        // Ours only by fallback: the webcam is still the saved choice and would
+        // take over when plugged in again.
+        assert!(takes_default_back(&parked, Some(SOURCE_NAME)));
+        assert!(!takes_default_back(&parked, Some(HEADSET)));
+        assert!(!takes_default_back(&parked, None));
+        // Parking did not touch the default.
+        assert!(!takes_default_back(&parked_to(None), Some(HEADSET)));
+        assert!(!takes_default_back(&parked_to(None), None));
     }
 
     #[test]
