@@ -28,12 +28,18 @@ build() {
   cd "podbridge"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  # ffmpeg-sys-next does not notice a system FFmpeg upgrade. Where the build files
+  # outlive one build, its bindings would go stale.
+  cargo clean --frozen --release -p ffmpeg-sys-next
   cargo build --frozen --release
 }
 
 check() {
   cd "podbridge"
   export RUSTUP_TOOLCHAIN=stable
+  # Same tests, without a second link-time optimisation pass. The target folder is
+  # their own, so they never replace the binary that build() made.
+  export CARGO_TARGET_DIR=target/check CARGO_PROFILE_RELEASE_LTO=off
   cargo test --frozen --release
 }
 
