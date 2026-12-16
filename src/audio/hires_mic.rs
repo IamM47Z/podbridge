@@ -488,6 +488,9 @@ impl Monitor {
             blocking(unpark_mic).await;
             self.shown = true;
         }
+        if !self.shown && self.polls.is_multiple_of(PARKED_CHECK_POLLS) {
+            blocking(keep_mic_parked).await;
+        }
 
         let app = self.recording_app().await;
         let enabled = self.aacp.hires_mic_enabled();
@@ -883,13 +886,16 @@ fn refresh_desktop_default_source(runtime: &tokio::runtime::Handle) {
 //
 // While the AirPods can't deliver mic audio the mic is "parked": another mic
 // becomes the default and apps pinned to ours are moved to it, then both are
-// undone when the AirPods are back. Apps see an ordinary device switch.
+// undone when the AirPods are back. Apps see an ordinary device switch. While
+// it stays listed it is also the session manager's next choice when the other
+// mic is unplugged, so the default is checked until then (see keep_parked).
 
 /// After a disconnect, how long the mic stays as it is before it is parked. A
 /// short drop (the AirPods reconnect right away) then changes nothing at all.
 const DISCONNECT_PARK_DELAY: Duration = Duration::from_secs(15);
 /// How often a parked mic is checked.
-const PARKED_CHECK_INTERVAL: Duration = POLL_INTERVAL.saturating_mul(5);
+const PARKED_CHECK_POLLS: u32 = 5;
+const PARKED_CHECK_INTERVAL: Duration = POLL_INTERVAL.saturating_mul(PARKED_CHECK_POLLS);
 /// After switching the default mic, time for the session manager to move the
 /// streams that follow the default before we look for the ones left behind.
 const DEFAULT_SWITCH_SETTLE: Duration = Duration::from_millis(400);
@@ -914,6 +920,19 @@ struct Parked {
     /// Recorders still on our mic after the default switch (apps pinned to it)
     /// that were moved to the other mic.
     moved: Vec<output::Recorder>,
+    /// The default while parked that is not of our making: the user's.
+    choice: Option<String>,
+    /// The mic made default while `choice` is unplugged.
+    stand_in: Option<String>,
+}
+
+/// What a parked mic needs done about the default microphone.
+#[derive(Debug, PartialEq, Eq)]
+enum Correction {
+    /// It fell back to ours: park again.
+    ParkAgain,
+    /// The user's microphone is plugged in again.
+    Restore(String),
 }
 
 impl Parked {
@@ -921,6 +940,12 @@ impl Parked {
         let mut s = String::new();
         if let Some(d) = &self.default_set {
             s.push_str(&format!("default\t{d}\n"));
+        }
+        if let Some(c) = &self.choice {
+            s.push_str(&format!("choice\t{c}\n"));
+        }
+        if let Some(m) = &self.stand_in {
+            s.push_str(&format!("stand-in\t{m}\n"));
         }
         for r in &self.moved {
             s.push_str(&format!(
@@ -940,6 +965,12 @@ impl Parked {
                 (Some("default"), Some(name), None) if !name.is_empty() => {
                     p.default_set = Some(name.to_string());
                 }
+                (Some("choice"), Some(name), None) if !name.is_empty() => {
+                    p.choice = Some(name.to_string());
+                }
+                (Some("stand-in"), Some(name), None) if !name.is_empty() => {
+                    p.stand_in = Some(name.to_string());
+                }
                 (Some("moved"), Some(index), app) => {
                     if let Ok(index) = index.parse() {
                         p.moved.push(output::Recorder {
@@ -953,15 +984,63 @@ impl Parked {
         }
         p
     }
+
+    /// Add what parking again changed.
+    fn add(&mut self, again: Parked) {
+        if again.default_set.is_some() {
+            if self.choice.is_some() {
+                self.stand_in = again.default_set;
+            } else {
+                self.default_set = again.default_set;
+            }
+        }
+        for recorder in again.moved {
+            if !self.moved.contains(&recorder) {
+                self.moved.push(recorder);
+            }
+        }
+    }
+}
+
+/// Follow the default microphone while parked. It falls back to ours when the
+/// microphone in use is unplugged, as ours comes next among the session manager's
+/// earlier choices. With that microphone still there, the user picked ours.
+fn correction(
+    parked: &mut Parked,
+    default: Option<&str>,
+    present: impl Fn(&str) -> bool,
+) -> Option<Correction> {
+    let default = default?;
+    if default == output::SOURCE_NAME {
+        let in_use = parked.choice.as_deref().or(parked.default_set.as_deref());
+        return in_use
+            .is_none_or(|mic| !present(mic))
+            .then_some(Correction::ParkAgain);
+    }
+    if parked.stand_in.as_deref() == Some(default) {
+        let choice = parked.choice.clone()?;
+        return present(&choice).then_some(Correction::Restore(choice));
+    }
+    if parked.default_set.as_deref() != Some(default) {
+        parked.choice = Some(default.to_string());
+        parked.stand_in = None;
+    } else if parked.choice.as_deref().is_some_and(&present) {
+        // Back by hand to the one parking chose.
+        parked.choice = None;
+        parked.stand_in = None;
+    }
+    None
 }
 
 /// Whether unparking makes ours the default again: not if the user picked
 /// another microphone meanwhile. Ours may be the default already, by falling
 /// back to it; it is still set then, or the microphone parking chose stays the
-/// saved one and takes over once it is plugged in again.
+/// saved one and takes over once it is plugged in again. If it fell back from
+/// the user's microphone, that one is to take over.
 fn takes_default_back(parked: &Parked, default: Option<&str>) -> bool {
     parked.default_set.is_some()
-        && (default == parked.default_set.as_deref() || default == Some(output::SOURCE_NAME))
+        && (default == parked.default_set.as_deref()
+            || (default == Some(output::SOURCE_NAME) && parked.choice.is_none()))
 }
 
 /// When the mic of AirPods that stay gone may be unloaded: at once if nothing
@@ -1002,10 +1081,11 @@ fn parked_path() -> std::path::PathBuf {
 /// still be undone. The moved recorders can't: their stream indices belong to
 /// the old sound server and may now name other apps' streams.
 fn carried_over(parked: Option<Parked>) -> Option<Parked> {
-    let default_set = parked?.default_set?;
+    let parked = parked?;
+    parked.default_set.as_ref()?;
     Some(Parked {
-        default_set: Some(default_set),
         moved: Vec::new(),
+        ..parked
     })
 }
 
@@ -1042,7 +1122,10 @@ fn park() -> Parked {
         );
         return parked;
     };
-    if output::default_source().as_deref() == Some(output::SOURCE_NAME) {
+    let default = output::default_source();
+    if default.as_deref() != Some(output::SOURCE_NAME) {
+        parked.choice = default;
+    } else {
         if output::set_default_source(&fallback) {
             info!(
                 "[hires] AirPods mic unavailable; default microphone is now {}",
@@ -1138,6 +1221,41 @@ fn park_mic() -> bool {
         mic.parked = Some(parked);
     }
     true
+}
+
+/// Keep the default off our silent mic, and on the user's (see correction).
+/// Blocking.
+fn keep_parked(mic: &mut SharedMic) {
+    let Some(parked) = &mut mic.parked else {
+        return;
+    };
+    let before = parked.clone();
+    let default = output::default_source();
+    match correction(parked, default.as_deref(), output::source_exists) {
+        // Without another mic there is nothing to switch to yet.
+        Some(Correction::ParkAgain) if output::fallback_source(output::SOURCE_NAME).is_some() => {
+            info!("[hires] the default microphone fell back to the parked AirPods mic");
+            parked.add(park());
+        }
+        Some(Correction::Restore(choice)) if output::set_default_source(&choice) => {
+            info!(
+                "[hires] {} is back; it's the default microphone again",
+                choice
+            );
+            parked.stand_in = None;
+        }
+        _ => {}
+    }
+    if *parked != before {
+        save_parked(Some(parked));
+    }
+}
+
+/// keep_parked for the monitor: AirPods connected, no bud worn. Blocking.
+fn keep_mic_parked() {
+    if let Some(mic) = shared_mic().as_mut() {
+        keep_parked(mic);
+    }
 }
 
 /// Unpark the mic (a bud is back in). Blocking.
@@ -1245,6 +1363,9 @@ impl Released {
             self.holders = apps;
         }
         if !self.removal.due(recording, Instant::now()) {
+            // Not before a removal: that moves the default off our mic by
+            // itself, and leaves the user's choice saved.
+            keep_parked(mic);
             return Some(PARKED_CHECK_INTERVAL);
         }
         info!(
@@ -1533,19 +1654,21 @@ fn spawn_decode_thread(
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureAction, Parked, RECORDER_GONE_GRACE, Removal, capture_action, carried_over,
-        monitor_stays, takes_default_back,
+        CaptureAction, Correction, Parked, RECORDER_GONE_GRACE, Removal, capture_action,
+        carried_over, correction, monitor_stays, takes_default_back,
     };
     use crate::audio::output::{Recorder, SOURCE_NAME};
     use std::time::{Duration, Instant};
 
     const WEBCAM: &str = "alsa_input.usb-webcam.analog-stereo";
+    const WEBCAM_2: &str = "alsa_input.usb-webcam-2.analog-stereo";
+    const BUILTIN: &str = "alsa_input.pci-builtin";
     const HEADSET: &str = "alsa_input.usb-headset.mono-fallback";
 
     fn parked_to(mic: Option<&str>) -> Parked {
         Parked {
             default_set: mic.map(str::to_string),
-            moved: Vec::new(),
+            ..Parked::default()
         }
     }
 
@@ -1586,6 +1709,96 @@ mod tests {
         assert!(removal.due(false, start + RECORDER_GONE_GRACE * 2));
     }
 
+    /// Parked while the user's microphone was the default.
+    fn parked_beside(mic: &str) -> Parked {
+        Parked {
+            choice: Some(mic.into()),
+            ..Parked::default()
+        }
+    }
+
+    #[test]
+    fn parks_again_when_the_default_fell_back_to_the_silent_mic() {
+        let gone = |_: &str| false;
+        let ours = Some(SOURCE_NAME);
+        let again = Some(Correction::ParkAgain);
+        assert_eq!(correction(&mut parked_to(Some(WEBCAM)), ours, gone), again);
+        assert_eq!(correction(&mut parked_beside(HEADSET), ours, gone), again);
+        // There was no other microphone to park to.
+        assert_eq!(correction(&mut parked_to(None), ours, gone), again);
+    }
+
+    #[test]
+    fn a_mic_picked_by_hand_while_parked_stays() {
+        let present = |_: &str| true;
+        // Ours: the microphone that was the default is still there.
+        let ours = Some(SOURCE_NAME);
+        assert_eq!(
+            correction(&mut parked_to(Some(WEBCAM)), ours, present),
+            None
+        );
+        assert_eq!(correction(&mut parked_beside(WEBCAM), ours, present), None);
+        // Another one, whether or not the webcam is there.
+        let mut parked = parked_to(Some(WEBCAM));
+        assert_eq!(correction(&mut parked, Some(HEADSET), |_| false), None);
+        assert_eq!(correction(&mut parked, None, |_| false), None);
+    }
+
+    #[test]
+    fn the_users_mic_comes_back_after_a_stand_in() {
+        // Picked while parked, then unplugged.
+        let mut parked = parked_to(Some(WEBCAM));
+        assert_eq!(correction(&mut parked, Some(HEADSET), |_| true), None);
+        assert_eq!(
+            correction(&mut parked, Some(SOURCE_NAME), |_| false),
+            Some(Correction::ParkAgain)
+        );
+        parked.add(parked_to(Some(BUILTIN)));
+        assert_eq!(
+            correction(&mut parked, Some(BUILTIN), |m| m != HEADSET),
+            None
+        );
+        // Not ours to take meanwhile.
+        assert!(!takes_default_back(&parked, Some(BUILTIN)));
+        assert_eq!(
+            correction(&mut parked, Some(BUILTIN), |_| true),
+            Some(Correction::Restore(HEADSET.into()))
+        );
+        // Back by hand to the one parking chose, while the other is there.
+        let mut back = parked.clone();
+        assert_eq!(correction(&mut back, Some(WEBCAM), |_| true), None);
+        assert_eq!(
+            correction(&mut back, Some(SOURCE_NAME), |m| m == HEADSET),
+            Some(Correction::ParkAgain)
+        );
+        // The user moved on from the stand-in: that is the choice now.
+        assert_eq!(correction(&mut parked, Some(WEBCAM_2), |_| true), None);
+        assert_eq!(parked.choice.as_deref(), Some(WEBCAM_2));
+    }
+
+    #[test]
+    fn parking_again_keeps_what_is_to_be_undone() {
+        let rec = |index| Recorder {
+            index,
+            app: Some("app".into()),
+        };
+        let mut parked = Parked {
+            default_set: Some(WEBCAM.into()),
+            moved: vec![rec(1), rec(2)],
+            ..Parked::default()
+        };
+        parked.add(Parked {
+            default_set: Some(HEADSET.into()),
+            moved: vec![rec(2), rec(3)],
+            ..Parked::default()
+        });
+        assert_eq!(parked.default_set.as_deref(), Some(HEADSET));
+        assert_eq!(parked.moved, vec![rec(1), rec(2), rec(3)]);
+        // The default could not be switched: the first switch is still to undo.
+        parked.add(Parked::default());
+        assert_eq!(parked.default_set.as_deref(), Some(HEADSET));
+    }
+
     #[test]
     fn unparking_takes_the_default_back_unless_the_user_picked_another() {
         let parked = parked_to(Some(WEBCAM));
@@ -1595,6 +1808,10 @@ mod tests {
         assert!(takes_default_back(&parked, Some(SOURCE_NAME)));
         assert!(!takes_default_back(&parked, Some(HEADSET)));
         assert!(!takes_default_back(&parked, None));
+        // By fallback from a microphone of the user's, which keeps its place.
+        let mut picked = parked_to(Some(WEBCAM));
+        picked.choice = Some(HEADSET.into());
+        assert!(!takes_default_back(&picked, Some(SOURCE_NAME)));
         // Parking did not touch the default.
         assert!(!takes_default_back(&parked_to(None), Some(HEADSET)));
         assert!(!takes_default_back(&parked_to(None), None));
@@ -1614,6 +1831,8 @@ mod tests {
                     app: None,
                 },
             ],
+            choice: Some(HEADSET.into()),
+            stand_in: Some(BUILTIN.into()),
         };
         assert_eq!(Parked::parse(&parked.serialize()), parked);
         assert_eq!(Parked::parse(""), Parked::default());
@@ -1628,6 +1847,7 @@ mod tests {
                 index: 7,
                 app: Some("app".into()),
             }],
+            ..Parked::default()
         };
         let kept = carried_over(Some(parked)).expect("default switch is kept");
         assert_eq!(
@@ -1642,6 +1862,7 @@ mod tests {
                 index: 7,
                 app: None,
             }],
+            ..Parked::default()
         };
         assert_eq!(carried_over(Some(moved_only)), None);
         assert_eq!(carried_over(None), None);
