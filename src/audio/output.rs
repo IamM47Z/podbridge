@@ -605,6 +605,11 @@ fn source_index(name: &str) -> Option<u32> {
     index.get()
 }
 
+/// Whether a source with this name exists.
+pub fn source_exists(name: &str) -> bool {
+    source_index(name).is_some()
+}
+
 /// A recording stream (source-output). The app name is kept with the index so
 /// a reused index isn't mistaken for it later.
 #[derive(Clone, Debug, PartialEq, Eq)]
