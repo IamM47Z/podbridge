@@ -876,10 +876,10 @@ fn refresh_desktop_default_source(runtime: &tokio::runtime::Handle) {
 // virtual mic is kept: across short disconnects, with no bud worn, and across
 // podbridge restarts (a new run adopts the loaded module). It is unloaded when
 // the hi-res mic is turned off, and when the AirPods stayed gone past
-// DISCONNECT_PARK_DELAY while no app records from any mic, or when podbridge
-// starts without AirPods and finds it left over: a mic without AirPods should
-// not stay listed. The next connection creates it again, which
-// an app recording from another mic at that moment can still trip over.
+// DISCONNECT_PARK_DELAY (also counted from a start without AirPods that finds
+// it left over) once no app records from any mic, after RECORDER_GONE_GRACE if
+// one did: a mic without AirPods should not stay listed. The next connection creates it again, which an app
+// recording from another mic at that moment can still trip over.
 //
 // While the AirPods can't deliver mic audio the mic is "parked": another mic
 // becomes the default and apps pinned to ours are moved to it, then both are
@@ -888,6 +888,8 @@ fn refresh_desktop_default_source(runtime: &tokio::runtime::Handle) {
 /// After a disconnect, how long the mic stays as it is before it is parked. A
 /// short drop (the AirPods reconnect right away) then changes nothing at all.
 const DISCONNECT_PARK_DELAY: Duration = Duration::from_secs(15);
+/// How often a parked mic is checked.
+const PARKED_CHECK_INTERVAL: Duration = POLL_INTERVAL.saturating_mul(5);
 /// After switching the default mic, time for the session manager to move the
 /// streams that follow the default before we look for the ones left behind.
 const DEFAULT_SWITCH_SETTLE: Duration = Duration::from_millis(400);
@@ -950,6 +952,28 @@ impl Parked {
             }
         }
         p
+    }
+}
+
+/// When the mic of AirPods that stay gone may be unloaded: at once if nothing
+/// records, else once nothing has recorded for RECORDER_GONE_GRACE (apps close
+/// and reopen their stream).
+#[derive(Default)]
+struct Removal {
+    /// An app recorded at an earlier check.
+    blocked: bool,
+    quiet_since: Option<Instant>,
+}
+
+impl Removal {
+    fn due(&mut self, recording: bool, now: Instant) -> bool {
+        if recording {
+            self.blocked = true;
+            self.quiet_since = None;
+            return false;
+        }
+        let since = *self.quiet_since.get_or_insert(now);
+        !self.blocked || now.duration_since(since) >= RECORDER_GONE_GRACE
     }
 }
 
@@ -1118,8 +1142,8 @@ fn unpark_mic() {
     }
 }
 
-/// The AirPods connection ended: park the mic after DISCONNECT_PARK_DELAY
-/// unless a new connection took it meanwhile, then remove it if nothing records.
+/// The AirPods connection ended: look after the mic until it is removed or the
+/// next connection takes it.
 fn release_mic(runtime: &tokio::runtime::Handle) {
     let generation = {
         let mut guard = shared_mic();
@@ -1127,68 +1151,103 @@ fn release_mic(runtime: &tokio::runtime::Handle) {
         mic.users = mic.users.saturating_sub(1);
         mic.generation
     };
+    tend_released_mic(runtime, generation);
+}
+
+/// No connection uses the mic: park it after DISCONNECT_PARK_DELAY unless a new
+/// connection took it meanwhile, keep it parked, and remove it once nothing
+/// records.
+fn tend_released_mic(runtime: &tokio::runtime::Handle, generation: u64) {
     runtime.spawn(async move {
-        tokio::time::sleep(DISCONNECT_PARK_DELAY).await;
-        // A squeeze mute outlasts the connection: with no monitor left, end it
-        // here once the recording does, before parking and removing.
-        let superseded = move || {
-            shared_mic()
-                .as_ref()
-                .is_none_or(|m| m.users > 0 || m.generation != generation)
-        };
-        let mut idle = mic_mute::Idle::default();
-        let mut missing = 0;
-        while blocking(move || !superseded() && mic_mute::pending())
-            .await
-            .unwrap_or(false)
-        {
-            // Twice, like the monitor: a restarted sound server lost the mic.
-            match blocking(|| output::source_consumer(output::SOURCE_NAME)).await {
-                Some(output::SourceUse::Missing) => missing += 1,
-                _ => missing = 0,
-            }
-            if missing >= 2 {
-                blocking(move || drop_lost_mic(generation)).await;
-                return;
-            }
-            idle = blocking(move || {
-                mic_mute::end_when_idle(&mut idle);
-                idle
+        let mut released = Released::default();
+        let mut wait = Some(DISCONNECT_PARK_DELAY);
+        while let Some(delay) = wait {
+            tokio::time::sleep(delay).await;
+            (wait, released) = blocking(move || {
+                let next = released.check(generation);
+                (next, released)
             })
             .await
             .unwrap_or_default();
-            tokio::time::sleep(POLL_INTERVAL).await;
         }
-        let _ = tokio::task::spawn_blocking(move || {
-            let mut guard = shared_mic();
-            let Some(mic) = guard.as_mut() else { return };
-            if mic.users > 0 || mic.generation != generation {
-                return;
-            }
-            // Often parked already: no bud was worn before the disconnect.
-            // A muted mic stays as it is (see park_mic).
-            if mic.parked.is_none() && !mic_mute::holds_the_mic() {
-                info!("[hires] AirPods still gone; switching apps to another microphone");
-                let parked = park();
-                save_parked(Some(&parked));
-                mic.parked = Some(parked);
-            }
-            // shortcut: checked once. If an app still records now, the mic
-            // stays listed until the AirPods connect and leave again. Upgrade:
-            // retry when the recorder watcher sees the last recorder leave.
-            if !output::any_recorder() {
-                info!(
-                    "[hires] nothing records; removing '{}' until the AirPods are back",
-                    output::SOURCE_NAME
-                );
-                // The parked state stays on disk: the next connection creates
-                // the mic again and undoes the default-mic switch.
-                drop(guard.take());
-                mic_mute::forget();
-            }
-        })
-        .await;
     });
+}
+
+/// What the checks of a released mic remember.
+#[derive(Default)]
+struct Released {
+    mute_idle: mic_mute::Idle,
+    missing: u32,
+    removal: Removal,
+    /// The apps last logged as recording.
+    holders: Vec<String>,
+}
+
+impl Released {
+    /// One check. Returns when to check again, or None when done. Blocking.
+    fn check(&mut self, generation: u64) -> Option<Duration> {
+        let in_use = |mic: &SharedMic| mic.users > 0 || mic.generation != generation;
+        if shared_mic().as_ref().is_none_or(in_use) {
+            return None;
+        }
+        // Twice, like the monitor: a restarted sound server lost the mic.
+        if matches!(
+            output::source_consumer(output::SOURCE_NAME),
+            output::SourceUse::Missing
+        ) {
+            self.missing += 1;
+            if self.missing >= 2 {
+                drop_lost_mic(generation);
+                return None;
+            }
+            return Some(POLL_INTERVAL);
+        }
+        self.missing = 0;
+        // A squeeze mute outlasts the connection: with no monitor left, end it
+        // here once the recording does, before parking and removing.
+        if mic_mute::pending() {
+            mic_mute::end_when_idle(&mut self.mute_idle);
+            return Some(POLL_INTERVAL);
+        }
+
+        let mut guard = shared_mic();
+        let mic = guard.as_mut().filter(|mic| !in_use(mic))?;
+        // Often parked already: no bud was worn before the disconnect.
+        // A muted mic stays as it is (see park_mic).
+        if mic.parked.is_none() && !mic_mute::holds_the_mic() {
+            info!("[hires] AirPods still gone; switching apps to another microphone");
+            let parked = park();
+            save_parked(Some(&parked));
+            mic.parked = Some(parked);
+        }
+
+        let apps = output::recording_apps();
+        // Unknown counts as recording.
+        let recording = apps.as_ref().is_none_or(|apps| !apps.is_empty());
+        if let Some(apps) = apps
+            && recording
+            && apps != self.holders
+        {
+            info!(
+                "[hires] keeping '{}' listed while an app records: {}",
+                output::SOURCE_NAME,
+                apps.join(", ")
+            );
+            self.holders = apps;
+        }
+        if !self.removal.due(recording, Instant::now()) {
+            return Some(PARKED_CHECK_INTERVAL);
+        }
+        info!(
+            "[hires] nothing records; removing '{}' until the AirPods are back",
+            output::SOURCE_NAME
+        );
+        // The parked state stays on disk: the next connection creates the mic
+        // again and undoes the default-mic switch.
+        drop(guard.take());
+        mic_mute::forget();
+        None
+    }
 }
 
 /// The sound server that held the virtual mic is gone, and the squeeze mute
@@ -1213,33 +1272,29 @@ fn monitor_stays(enabled: bool, recording: bool, mute_pending: bool) -> bool {
     enabled || recording || mute_pending
 }
 
-/// Whether a leftover mic is removed: only when nothing records, since a mic
-/// disappearing under a recording app can abort it (see the section comment).
-fn remove_leftover(leftover: bool, recording: bool) -> bool {
-    leftover && !recording
-}
-
-/// podbridge started without AirPods and an earlier run left the mic loaded:
-/// remove it like release_mic does after a disconnect. Blocking.
-pub fn remove_leftover_mic() {
-    if !remove_leftover(output::leftover_module(), output::any_recorder()) {
-        return;
+/// podbridge started without AirPods: look after a mic that an earlier run left
+/// loaded, like after a disconnect. Blocking.
+pub fn release_leftover_mic(runtime: &tokio::runtime::Handle) {
+    let generation = 0;
+    {
+        let mut guard = shared_mic();
+        if guard.is_some() {
+            // A connection has it already.
+            return;
+        }
+        let Some(vmic) = VirtualMic::leftover() else {
+            return;
+        };
+        *guard = Some(SharedMic {
+            vmic,
+            // An earlier run may have parked it already; keep that state so the
+            // next connection restores the default mic.
+            parked: load_parked(),
+            users: 0,
+            generation,
+        });
     }
-    // An earlier run may have parked it already; keep that state so the next
-    // connection restores the default mic.
-    if load_parked().is_none() {
-        save_parked(Some(&park()));
-    }
-    // park() takes a moment; an app may have started recording meanwhile.
-    if output::any_recorder() {
-        return;
-    }
-    info!(
-        "[hires] no AirPods and nothing records; removing leftover '{}'",
-        output::SOURCE_NAME
-    );
-    output::unload_leftover();
-    mic_mute::forget();
+    tend_released_mic(runtime, generation);
 }
 
 /// The hi-res mic was turned off: unload the virtual mic. Blocking.
@@ -1469,9 +1524,11 @@ fn spawn_decode_thread(
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureAction, Parked, capture_action, carried_over, monitor_stays, remove_leftover,
+        CaptureAction, Parked, RECORDER_GONE_GRACE, Removal, capture_action, carried_over,
+        monitor_stays,
     };
     use crate::audio::output::Recorder;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn the_monitor_stays_while_it_has_something_to_do() {
@@ -1483,10 +1540,31 @@ mod tests {
     }
 
     #[test]
-    fn leftover_mic_is_removed_only_when_nothing_records() {
-        assert!(remove_leftover(true, false));
-        assert!(!remove_leftover(true, true));
-        assert!(!remove_leftover(false, false));
+    fn an_unused_mic_is_removed_at_once() {
+        assert!(Removal::default().due(false, Instant::now()));
+    }
+
+    #[test]
+    fn a_blocked_removal_is_retried_once_the_recording_is_over() {
+        let mut removal = Removal::default();
+        let start = Instant::now();
+        assert!(!removal.due(true, start));
+        // Between two streams of a call the app may come right back.
+        let gone = start + Duration::from_secs(3600);
+        assert!(!removal.due(false, gone));
+        assert!(!removal.due(false, gone + RECORDER_GONE_GRACE / 2));
+        assert!(removal.due(false, gone + RECORDER_GONE_GRACE));
+    }
+
+    #[test]
+    fn a_recording_that_returns_starts_the_wait_again() {
+        let mut removal = Removal::default();
+        let start = Instant::now();
+        assert!(!removal.due(true, start));
+        assert!(!removal.due(false, start));
+        assert!(!removal.due(true, start + RECORDER_GONE_GRACE / 2));
+        assert!(!removal.due(false, start + RECORDER_GONE_GRACE));
+        assert!(removal.due(false, start + RECORDER_GONE_GRACE * 2));
     }
 
     #[test]
