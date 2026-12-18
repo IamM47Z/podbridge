@@ -4,8 +4,8 @@
 
 use super::{
     AudioSource, AudioSourceType, BatteryComponent, BatteryInfo, BatteryStatus, ConnectedDevice,
-    ControlCommandIdentifiers, ControlCommandStatus, EarDetectionStatus, HEADER_BYTES,
-    ProximityKey, StemPressBudType, StemPressType, opcodes,
+    ControlCommandIdentifiers, ControlCommandStatus, EarDetectionStatus, HANDSHAKE_ACK_BYTES,
+    HEADER_BYTES, ProximityKey, StemPressBudType, StemPressType, opcodes,
 };
 use log::{debug, error, info};
 use std::sync::Once;
@@ -28,6 +28,8 @@ pub enum Packet {
     /// The response text, decoded lossily as UTF-8.
     SmartRoutingResponse(String),
     EqData,
+    /// The answer to our handshake: from here on the AirPods act on requests.
+    HandshakeAck,
     Unknown {
         opcode: u8,
     },
@@ -128,6 +130,9 @@ fn opcode_name(opcode: u8) -> &'static str {
 
 /// Decode one AACP packet, header included.
 pub fn parse(packet: &[u8]) -> Result<Packet, ParseError> {
+    if packet.starts_with(&HANDSHAKE_ACK_BYTES) {
+        return Ok(Packet::HandshakeAck);
+    }
     if !packet.starts_with(&HEADER_BYTES) {
         return Err(ParseError::BadHeader);
     }
@@ -366,6 +371,16 @@ mod tests {
             Err(ParseError::BadHeader)
         );
         assert_eq!(parse(&[0x04, 0x00, 0x04, 0x00]), Err(ParseError::TooShort));
+    }
+
+    #[test]
+    fn handshake_ack() {
+        // Captured from AirPods Pro 3 (A3064), 30 ms to 1.2 s after the handshake.
+        let ack = hex::decode("010004000000010003000000000000000000").unwrap();
+        assert_eq!(parse(&ack), Ok(Packet::HandshakeAck));
+        // librepods matches the first four bytes only.
+        assert_eq!(parse(&[0x01, 0x00, 0x04, 0x00]), Ok(Packet::HandshakeAck));
+        assert_eq!(parse(&[0x01, 0x00, 0x04]), Err(ParseError::BadHeader));
     }
 
     #[test]

@@ -120,6 +120,11 @@ pub struct AACPManager {
     convo_user_changed: Arc<AtomicBool>,
     /// The send task has written all it was given and ended.
     sent_all: Arc<Notify>,
+    /// The AirPods acknowledged the handshake on this connection.
+    acked: Arc<watch::Sender<bool>>,
+    /// A battery or ear report arrived on this connection: the notification
+    /// request took effect.
+    reporting: Arc<watch::Sender<bool>>,
 }
 
 impl AACPManager {
@@ -137,6 +142,8 @@ impl AACPManager {
             connected: Arc::new(watch::channel(false).0),
             convo_user_changed: Arc::new(AtomicBool::new(false)),
             sent_all: Arc::new(Notify::new()),
+            acked: Arc::new(watch::channel(false).0),
+            reporting: Arc::new(watch::channel(false).0),
         }
     }
 
@@ -543,6 +550,7 @@ impl AACPManager {
             Packet::BatteryInfo(batteries) => {
                 let mut state = self.state.lock().await;
                 state.battery_info = batteries.clone();
+                self.reporting.send_replace(true);
                 if let Some(ref tx) = state.event_tx {
                     let _ = tx.send(AACPEvent::BatteryInfo(batteries));
                 }
@@ -583,6 +591,7 @@ impl AACPManager {
                 let mut state = self.state.lock().await;
                 state.old_ear_detection_status = state.ear_detection_status.clone();
                 state.ear_detection_status = statuses.clone();
+                self.reporting.send_replace(true);
 
                 if let Some(ref tx) = state.event_tx {
                     debug!(
@@ -715,6 +724,10 @@ impl AACPManager {
                 }
             }
             Packet::EqData => debug!("Received EQ Data"),
+            Packet::HandshakeAck => {
+                debug!("AirPods acknowledged the handshake");
+                self.acked.send_replace(true);
+            }
             Packet::Unknown { opcode } => {
                 debug!("Received unknown packet with opcode {:#04x}", opcode)
             }
@@ -747,6 +760,32 @@ impl AACPManager {
         self.send_packet(&AACP_STOP_AUDIO).await
     }
 
+    /// Send the handshake and wait for the AirPods to acknowledge it, sending
+    /// it again after each `ack_wait` without an answer, `attempts` times in
+    /// all. Requests sent before the acknowledgement are discarded by the
+    /// AirPods, and it can take over a second on a link that just came up.
+    pub async fn handshake(&self, ack_wait: Duration, attempts: u32) -> bool {
+        for _ in 0..attempts {
+            if self.send_handshake().await.is_err() {
+                return false;
+            }
+            if raised_within(&self.acked, ack_wait).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Wait `wait` for the first battery or ear report. Without one, request
+    /// notifications again and wait once more. Returns whether a report came.
+    pub async fn ensure_reports(&self, wait: Duration) -> bool {
+        if raised_within(&self.reporting, wait).await {
+            return true;
+        }
+        info!("No battery or ear report yet; requesting notifications again");
+        self.send_notification_request().await.is_ok() && raised_within(&self.reporting, wait).await
+    }
+
     pub async fn send_notification_request(&self) -> Result<()> {
         let opcode = [opcodes::REQUEST_NOTIFICATIONS, 0x00];
         let data = [0xFF, 0xFF, 0xFF, 0xFF];
@@ -762,7 +801,7 @@ impl AACPManager {
         self.send_data_packet(&packet).await
     }
 
-    pub async fn send_handshake(&self) -> Result<()> {
+    async fn send_handshake(&self) -> Result<()> {
         let packet = [
             0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00,
@@ -915,6 +954,14 @@ fn store_proximity_keys(
     }
 }
 
+/// True once `flag` is raised, waiting up to `wait` for it.
+async fn raised_within(flag: &watch::Sender<bool>, wait: Duration) -> bool {
+    let mut flag = flag.subscribe();
+    tokio::time::timeout(wait, flag.wait_for(|raised| *raised))
+        .await
+        .is_ok_and(|raised| raised.is_ok())
+}
+
 async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     manager.arm_hires_mic().await;
@@ -1065,6 +1112,103 @@ mod tests {
                 value,
             })) if value == vec![0x02]
         ));
+    }
+
+    const HANDSHAKE: &str = "00000400010002000000000000000000";
+    const HANDSHAKE_ACK: &str = "010004000000010003000000000000000000";
+    const NOTIFICATION_REQUEST: &str = "040004000f00ffffffff";
+    const TICK: std::time::Duration = std::time::Duration::from_millis(40);
+
+    /// A manager whose outgoing packets land in the returned receiver, as the
+    /// send task would get them.
+    async fn manager_with_outbox() -> (AACPManager, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+        let manager = AACPManager::new();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        manager.state.lock().await.sender = Some(tx);
+        (manager, rx)
+    }
+
+    fn sent(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(hex::encode)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn handshake_returns_once_acknowledged() {
+        let (manager, mut rx) = manager_with_outbox().await;
+        let waiting = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.handshake(TICK * 50, 3).await }
+        });
+        tokio::time::sleep(TICK).await;
+        assert_eq!(sent(&mut rx), [HANDSHAKE]);
+        assert!(!waiting.is_finished());
+        manager
+            .receive_packet(&hex::decode(HANDSHAKE_ACK).unwrap())
+            .await;
+        assert!(waiting.await.unwrap());
+        assert!(sent(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handshake_is_sent_again_until_acknowledged() {
+        let (manager, mut rx) = manager_with_outbox().await;
+        let waiting = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.handshake(TICK * 2, 3).await }
+        });
+        // One wait has passed, the second is running.
+        tokio::time::sleep(TICK * 3).await;
+        assert_eq!(sent(&mut rx), [HANDSHAKE, HANDSHAKE]);
+        manager
+            .receive_packet(&hex::decode(HANDSHAKE_ACK).unwrap())
+            .await;
+        assert!(waiting.await.unwrap());
+        assert!(sent(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handshake_gives_up_after_its_attempts() {
+        let (manager, mut rx) = manager_with_outbox().await;
+        assert!(!manager.handshake(TICK, 3).await);
+        assert_eq!(sent(&mut rx), [HANDSHAKE, HANDSHAKE, HANDSHAKE]);
+    }
+
+    #[tokio::test]
+    async fn notifications_are_requested_again_without_a_report() {
+        let (manager, mut rx) = manager_with_outbox().await;
+        assert!(!manager.ensure_reports(TICK).await);
+        assert_eq!(sent(&mut rx), [NOTIFICATION_REQUEST]);
+    }
+
+    #[tokio::test]
+    async fn a_report_after_the_second_request_counts() {
+        let (manager, mut rx) = manager_with_outbox().await;
+        let waiting = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.ensure_reports(TICK * 2).await }
+        });
+        tokio::time::sleep(TICK * 3).await;
+        assert_eq!(sent(&mut rx), [NOTIFICATION_REQUEST]);
+        // Ear detection: both buds in the case.
+        manager
+            .receive_packet(&frame(&[0x06, 0x00, 0x02, 0x02]))
+            .await;
+        assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_battery_or_ear_report_needs_no_second_request() {
+        // Battery: one entry, case at 76%, not charging.
+        let battery = frame(&[0x04, 0x00, 0x01, 0x08, 0x01, 0x4C, 0x02, 0x01]);
+        let ear = frame(&[0x06, 0x00, 0x00, 0x00]);
+        for report in [battery, ear] {
+            let (manager, mut rx) = manager_with_outbox().await;
+            manager.receive_packet(&report).await;
+            assert!(manager.ensure_reports(TICK * 50).await);
+            assert!(sent(&mut rx).is_empty());
+        }
     }
 
     /// Apple Support 108764: with Automatic Ear Detection off, all audio plays
