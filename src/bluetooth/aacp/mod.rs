@@ -35,6 +35,10 @@ const RECV_BUF_LEN: usize = 4096;
 /// recv loop, which would stall control traffic too.
 const AUDIO_CHANNEL_CAP: usize = 256;
 
+/// How long after the first battery report a missing ear report means the
+/// AirPods will not send one. It normally follows within 100 ms.
+const EARS_SILENT_AFTER: Duration = Duration::from_secs(3);
+
 #[derive(Debug, Clone)]
 pub enum AACPEvent {
     BatteryInfo(Vec<BatteryInfo>),
@@ -71,6 +75,8 @@ pub struct AACPManagerState {
     pub conversational_awareness_status: u8,
     pub old_ear_detection_status: Vec<EarDetectionStatus>,
     pub ear_detection_status: Vec<EarDetectionStatus>,
+    /// When the first battery report of this connection arrived.
+    reporting_since: Option<Instant>,
     event_tx: Option<mpsc::UnboundedSender<AACPEvent>>,
     pub airpods_mac: Option<Address>,
     /// When set, recv_thread forwards raw 0x58 audio SDUs here (hi-res mic).
@@ -91,6 +97,7 @@ impl AACPManagerState {
             conversational_awareness_status: 0,
             old_ear_detection_status: Vec::new(),
             ear_detection_status: Vec::new(),
+            reporting_since: None,
             event_tx: None,
             airpods_mac: None,
             audio_tx: None,
@@ -214,7 +221,8 @@ impl AACPManager {
     /// yet) counts as not worn, here as in the media controller: the AirPods
     /// connect when the case opens, before anyone wears them. Automatic Ear
     /// Detection off counts as worn: then all audio plays to the AirPods
-    /// whether or not they are worn (Apple Support 108764).
+    /// whether or not they are worn (Apple Support 108764). It is off when
+    /// reported so, or when other reports come and none about the ears.
     pub async fn is_worn(&self) -> bool {
         let state = self.state.lock().await;
         let ear_detection_off = state
@@ -223,9 +231,10 @@ impl AACPManager {
             .find(|s| s.identifier == ControlCommandIdentifiers::EarDetectionConfig)
             .is_some_and(|s| !crate::devices::controls::is_on(&s.value));
         ear_detection_off
-            || state
-                .ear_detection_status
-                .contains(&EarDetectionStatus::InEar)
+            || worn(
+                &state.ear_detection_status,
+                state.reporting_since.map(|t| t.elapsed()),
+            )
     }
 
     /// True once the AirPods have reported an ear-detection state on this
@@ -550,6 +559,7 @@ impl AACPManager {
             Packet::BatteryInfo(batteries) => {
                 let mut state = self.state.lock().await;
                 state.battery_info = batteries.clone();
+                state.reporting_since.get_or_insert_with(Instant::now);
                 self.reporting.send_replace(true);
                 if let Some(ref tx) = state.event_tx {
                     let _ = tx.send(AACPEvent::BatteryInfo(batteries));
@@ -962,6 +972,18 @@ async fn raised_within(flag: &watch::Sender<bool>, wait: Duration) -> bool {
         .is_ok_and(|raised| raised.is_ok())
 }
 
+/// True if a bud is in an ear. `reporting_for` is the time since the first
+/// battery report. Reports that keep coming without one about the ears mean
+/// Automatic Ear Detection is off, which the AirPods may not say otherwise:
+/// then they count as worn, as is_worn() explains. No report at all means the
+/// notification request was lost, and nothing is known.
+fn worn(ears: &[EarDetectionStatus], reporting_for: Option<Duration>) -> bool {
+    if ears.is_empty() {
+        return reporting_for.is_some_and(|t| t > EARS_SILENT_AFTER);
+    }
+    ears.contains(&EarDetectionStatus::InEar)
+}
+
 async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
     let mut buf = vec![0u8; RECV_BUF_LEN];
     manager.arm_hires_mic().await;
@@ -1209,6 +1231,35 @@ mod tests {
             assert!(manager.ensure_reports(TICK * 50).await);
             assert!(sent(&mut rx).is_empty());
         }
+    }
+
+    /// AirPods with Automatic Ear Detection off may never send an ear report,
+    /// and AirPods Pro 3 do not report that setting either. Other reports
+    /// arriving without one is then the only sign, and it must not leave the
+    /// AirPods unused for the whole connection.
+    #[test]
+    fn reports_without_an_ear_report_count_as_worn_after_a_while() {
+        use super::{EARS_SILENT_AFTER, EarDetectionStatus::*, worn};
+        let ms = std::time::Duration::from_millis(1);
+        // No report of any kind: the notification request did not take effect.
+        assert!(!worn(&[], None));
+        // The ear report normally follows the battery report within 100 ms.
+        assert!(!worn(&[], Some(EARS_SILENT_AFTER - ms)));
+        assert!(worn(&[], Some(EARS_SILENT_AFTER + ms)));
+        // A reported status always wins.
+        assert!(!worn(&[OutOfEar, InCase], Some(EARS_SILENT_AFTER + ms)));
+        assert!(worn(&[OutOfEar, InEar], None));
+    }
+
+    #[tokio::test]
+    async fn a_battery_report_alone_does_not_count_as_worn_at_once() {
+        use super::*;
+        let manager = AACPManager::new();
+        manager
+            .receive_packet(&frame(&[0x04, 0x00, 0x01, 0x08, 0x01, 0x4C, 0x02, 0x01]))
+            .await;
+        assert!(!manager.is_worn().await);
+        assert!(manager.state.lock().await.reporting_since.is_some());
     }
 
     /// Before the first ear report nothing says a bud is in an ear: the
