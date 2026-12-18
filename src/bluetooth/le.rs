@@ -192,14 +192,12 @@ fn auto_connect_enabled(preferences: &HashMap<String, HashMap<String, bool>>, ma
         .unwrap_or(true)
 }
 
-/// Connect the AirPods when their advert from `addr` says they are
-/// disconnected and auto-connect is on. One attempt per address at a time; a
-/// failed one blocks that address for 30 s, since adverts arrive constantly.
+/// Connect the AirPods when their advert says they are disconnected and
+/// auto-connect is on.
 async fn auto_connect(
     apple_data: &[u8],
     airpods_mac: &str,
-    addr: Address,
-    connecting: &Arc<Mutex<HashSet<Address>>>,
+    connecting: &Arc<Mutex<HashSet<String>>>,
 ) {
     debug!("Connection state: {:?}", apple_data.get(10));
     if !advertises_disconnected(apple_data) {
@@ -219,14 +217,57 @@ async fn auto_connect(
         );
         return;
     }
+    connect_once(
+        airpods_mac,
+        connecting,
+        || crate::bluetooth::discovery::is_connected(airpods_mac),
+        || bluetoothctl_connect(airpods_mac),
+    )
+    .await;
+}
+
+/// Run `connect` for the AirPods `mac` unless an attempt for them is running,
+/// one failed in the last 30 s, or they turn out to be connected already.
+/// Keyed by the AirPods, not by the advert's address: both buds advertise,
+/// each from an address that rotates.
+async fn connect_once<C, K>(
+    mac: &str,
+    connecting: &Arc<Mutex<HashSet<String>>>,
+    is_connected: impl FnOnce() -> C,
+    connect: impl FnOnce() -> K,
+) where
+    C: Future<Output = bool>,
+    K: Future<Output = bool>,
+{
+    // Held while connecting, so a second advert waits here for the result.
     let mut cm = connecting.lock().await;
-    if !cm.insert(addr) {
-        info!(
-            "Already connecting to {}, skipping duplicate attempt.",
-            airpods_mac
-        );
+    if !cm.insert(mac.to_string()) {
+        info!("Already connecting to {}, skipping duplicate attempt.", mac);
         return;
     }
+    // The advert may be older than the connection the attempt before this
+    // one made. Connecting again would hit a link still being set up.
+    if is_connected().await {
+        debug!("{} connected meanwhile; ignoring the older advert", mac);
+        cm.remove(mac);
+        return;
+    }
+    if connect().await {
+        cm.remove(mac);
+    } else {
+        // Retry on a later advert, but not on every one.
+        drop(cm);
+        let connecting = Arc::clone(connecting);
+        let mac = mac.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            connecting.lock().await.remove(&mac);
+        });
+    }
+}
+
+/// Ask BlueZ to connect the AirPods. Returns whether it did.
+async fn bluetoothctl_connect(airpods_mac: &str) -> bool {
     info!(
         "AirPods are disconnected, attempting to connect to {}",
         airpods_mac
@@ -238,10 +279,10 @@ async fn auto_connect(
         .arg(airpods_mac)
         .output()
         .await;
-    let connected = matches!(&output, Ok(o) if o.status.success());
     match output {
         Ok(output) if output.status.success() => {
             info!("Successfully connected to AirPods {}", airpods_mac);
+            true
         }
         Ok(output) => {
             info!(
@@ -249,24 +290,15 @@ async fn auto_connect(
                 airpods_mac,
                 String::from_utf8_lossy(&output.stderr)
             );
+            false
         }
         Err(e) => {
             info!(
                 "Failed to execute bluetoothctl to connect to AirPods {}: {}",
                 airpods_mac, e
             );
+            false
         }
-    }
-    if connected {
-        cm.remove(&addr);
-    } else {
-        // Retry on a later advert, but not on every one.
-        drop(cm);
-        let connecting = Arc::clone(connecting);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            connecting.lock().await.remove(&addr);
-        });
     }
 }
 
@@ -293,7 +325,7 @@ pub async fn start_le_monitor(tray_handle: Option<ksni::Handle<MyTray>>) -> blue
     let mut verified_macs: HashMap<Address, String> = HashMap::new();
     let mut failed_macs: HashSet<Address> = HashSet::new();
     let listening_macs = Arc::new(std::sync::Mutex::new(HashSet::<Address>::new()));
-    let connecting_macs = Arc::new(Mutex::new(HashSet::<Address>::new()));
+    let connecting_macs = Arc::new(Mutex::new(HashSet::<String>::new()));
     let lid_notices = Arc::new(std::sync::Mutex::new(LidNotices::default()));
 
     let pattern = Pattern {
@@ -404,7 +436,7 @@ pub async fn start_le_monitor(tray_handle: Option<ksni::Handle<MyTray>>) -> blue
                 let airpods_mac = matched_airpods_mac.clone();
                 let connecting = Arc::clone(&connecting_macs);
                 tokio::spawn(async move {
-                    auto_connect(&apple_data, &airpods_mac, addr, &connecting).await;
+                    auto_connect(&apple_data, &airpods_mac, &connecting).await;
                 });
             }
             let Some(mut events) = events else {
@@ -462,7 +494,6 @@ pub async fn start_le_monitor(tray_handle: Option<ksni::Handle<MyTray>>) -> blue
                                 auto_connect(
                                     apple_data,
                                     &matched_airpods_mac,
-                                    addr,
                                     &connecting_macs_clone,
                                 )
                                 .await;
@@ -534,6 +565,70 @@ mod tests {
         ];
         data.extend([0u8; 16]);
         data
+    }
+
+    /// Stands in for BlueZ: `connect` succeeds or fails as told and counts
+    /// its calls.
+    struct Link {
+        connected: std::sync::atomic::AtomicBool,
+        attempts: std::sync::atomic::AtomicU32,
+        succeeds: bool,
+    }
+
+    impl Link {
+        fn new(succeeds: bool) -> Self {
+            Link {
+                connected: false.into(),
+                attempts: 0.into(),
+                succeeds,
+            }
+        }
+
+        async fn advert_says_disconnected(&self, connecting: &Arc<Mutex<HashSet<String>>>) {
+            use std::sync::atomic::Ordering::SeqCst;
+            connect_once(
+                "02:00:00:00:00:01",
+                connecting,
+                || async { self.connected.load(SeqCst) },
+                || async {
+                    self.attempts.fetch_add(1, SeqCst);
+                    // Connecting takes a while; a second advert arrives meanwhile.
+                    tokio::task::yield_now().await;
+                    self.connected.store(self.succeeds, SeqCst);
+                    self.succeeds
+                },
+            )
+            .await;
+        }
+
+        fn attempts(&self) -> u32 {
+            self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_advert_older_than_the_connection_does_not_connect_again() {
+        let link = Link::new(true);
+        let connecting = Arc::default();
+        tokio::join!(
+            link.advert_says_disconnected(&connecting),
+            link.advert_says_disconnected(&connecting),
+        );
+        assert_eq!(link.attempts(), 1);
+        // Once they disconnect, the next advert connects again.
+        link.connected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        link.advert_says_disconnected(&connecting).await;
+        assert_eq!(link.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_is_not_repeated_on_the_next_advert() {
+        let link = Link::new(false);
+        let connecting = Arc::default();
+        link.advert_says_disconnected(&connecting).await;
+        link.advert_says_disconnected(&connecting).await;
+        assert_eq!(link.attempts(), 1);
     }
 
     const IN_CASE: u8 = 0x62;
