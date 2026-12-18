@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const HEADER_BYTES: [u8; 4] = [0x04, 0x00, 0x04, 0x00];
 
+/// How the AirPods' answer to the handshake starts. It is the one packet
+/// podbridge handles that does not carry HEADER_BYTES.
+pub(super) const HANDSHAKE_ACK_BYTES: [u8; 4] = [0x01, 0x00, 0x04, 0x00];
+
 /// 0x58 microphone-stream control packets (include the 04 00 04 00 header).
 pub(super) const AACP_START_AUDIO: [u8; 19] = [
     0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x82, 0x00, 0x00, 0x00,

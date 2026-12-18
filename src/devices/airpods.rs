@@ -115,14 +115,24 @@ fn clear_tray_batteries(tray: &mut MyTray) {
     tray.battery_c_status = None;
 }
 
+/// How long the AirPods get to acknowledge one handshake. Measured on AirPods
+/// Pro 3: 30 ms on a settled link, 1.2 s right after a reconnect.
+const HANDSHAKE_ACK_WAIT: Duration = Duration::from_secs(2);
+const HANDSHAKE_ATTEMPTS: u32 = 3;
+/// Reports follow the notification request within 100 ms when it took effect.
+const REPORT_WAIT: Duration = Duration::from_secs(1);
+
 /// The packets that open an AACP session, and the requests that follow them.
 async fn send_handshake_and_requests(aacp_manager: &AACPManager) {
     info!("Sending handshake");
-    if let Err(e) = aacp_manager.send_handshake().await {
-        error!("Failed to send handshake to AirPods device: {}", e);
+    if !aacp_manager
+        .handshake(HANDSHAKE_ACK_WAIT, HANDSHAKE_ATTEMPTS)
+        .await
+    {
+        // Carry on as before the acknowledgement was awaited: the requests
+        // may still land, and ensure_reports() below repeats the main one.
+        error!("The AirPods did not acknowledge the handshake");
     }
-
-    sleep(Duration::from_millis(300)).await;
 
     info!("Setting feature flags");
     if let Err(e) = aacp_manager.send_set_feature_flags_packet().await {
@@ -148,6 +158,13 @@ async fn send_handshake_and_requests(aacp_manager: &AACPManager) {
     {
         error!("Failed to request proximity keys: {}", e);
     }
+
+    let aacp = aacp_manager.clone();
+    spawn_for_connection(aacp_manager, async move {
+        if !aacp.ensure_reports(REPORT_WAIT).await {
+            error!("The AirPods sent no battery or ear report after two notification requests");
+        }
+    });
 }
 
 async fn restore_pending_conversation_detection(aacp_manager: &AACPManager) {
