@@ -70,6 +70,19 @@ pub(crate) async fn connect_a2dp_profile(mac: &str) -> bluer::Result<()> {
     }
 }
 
+/// True if BlueZ reports the device connected. False when it cannot be asked.
+pub(crate) async fn is_connected(mac: &str) -> bool {
+    let Ok(addr) = mac.parse::<bluer::Address>() else {
+        return false;
+    };
+    async {
+        let adapter = bluer::Session::new().await?.default_adapter().await?;
+        adapter.device(addr)?.is_connected().await
+    }
+    .await
+    .unwrap_or(false)
+}
+
 /// The alias to set so BlueZ shows the name the AirPods report, or `None`
 /// when it already matches or the reported name is empty.
 fn alias_to_set<'a>(current: &str, reported: &'a str) -> Option<&'a str> {
