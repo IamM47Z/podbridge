@@ -44,8 +44,8 @@ const FALLBACK_IDLE: Duration = Duration::from_secs(3);
 /// (a WirePlumber restart resets its runtime setting).
 const WIREPLUMBER_RECHECK_POLLS: u32 = 25;
 const LEVEL_RELEASE: f32 = 0.85;
-/// After connecting, how long a parked mic waits for the first ear-detection
-/// report before it is unparked anyway (ear detection may be switched off).
+/// After connecting, how long the monitor waits for the first ear-detection
+/// report before it acts on is_worn() without one.
 const EAR_REPORT_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -619,9 +619,9 @@ impl Monitor {
     /// them) must not stop the mic, hide it or switch outputs.
     async fn wearing(&mut self) -> Wearing {
         let now = self.aacp.is_worn().await;
-        // Right after connecting is_worn() is only a guess until the AirPods
-        // report their ear state (they connect when the case opens, not yet
-        // worn): wait for the report, or briefly in case ear detection is off.
+        // Right after connecting is_worn() says no until the AirPods report
+        // their ear state (they connect when the case opens, not yet worn):
+        // wait for the report, or briefly in case none comes.
         // The report also marks the end of the AACP handshake; a mic START sent
         // before that is ignored by the AirPods (the capture then stalls and has
         // to be restarted) and lands in the middle of A2DP setup.
