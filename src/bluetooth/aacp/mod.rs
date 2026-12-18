@@ -210,10 +210,11 @@ impl AACPManager {
         let _ = rx.wait_for(|up| !*up).await;
     }
 
-    /// True if at least one bud is in an ear. An empty status (not reported yet)
-    /// counts as wearing so it never blocks. So does Automatic Ear Detection
-    /// off: then all audio plays to the AirPods whether or not they are worn
-    /// (Apple Support 108764).
+    /// True if at least one bud is in an ear. An empty status (not reported
+    /// yet) counts as not worn, here as in the media controller: the AirPods
+    /// connect when the case opens, before anyone wears them. Automatic Ear
+    /// Detection off counts as worn: then all audio plays to the AirPods
+    /// whether or not they are worn (Apple Support 108764).
     pub async fn is_worn(&self) -> bool {
         let state = self.state.lock().await;
         let ear_detection_off = state
@@ -222,14 +223,13 @@ impl AACPManager {
             .find(|s| s.identifier == ControlCommandIdentifiers::EarDetectionConfig)
             .is_some_and(|s| !crate::devices::controls::is_on(&s.value));
         ear_detection_off
-            || state.ear_detection_status.is_empty()
             || state
                 .ear_detection_status
                 .contains(&EarDetectionStatus::InEar)
     }
 
     /// True once the AirPods have reported an ear-detection state on this
-    /// connection (is_worn() is only a guess before that).
+    /// connection (is_worn() says no before that).
     pub async fn ear_status_reported(&self) -> bool {
         !self.state.lock().await.ear_detection_status.is_empty()
     }
@@ -1209,6 +1209,30 @@ mod tests {
             assert!(manager.ensure_reports(TICK * 50).await);
             assert!(sent(&mut rx).is_empty());
         }
+    }
+
+    /// Before the first ear report nothing says a bud is in an ear: the
+    /// AirPods connect when the case opens, and a lost notification request
+    /// leaves the status empty for the whole connection.
+    #[tokio::test]
+    async fn no_ear_report_counts_as_not_worn() {
+        use super::*;
+        let manager = AACPManager::new();
+        assert!(!manager.is_worn().await);
+        manager
+            .receive_packet(&frame(&[0x06, 0x00, 0x01, 0x00]))
+            .await;
+        assert!(manager.is_worn().await);
+    }
+
+    #[tokio::test]
+    async fn ear_detection_off_counts_as_worn_without_a_report() {
+        use super::*;
+        let manager = AACPManager::new();
+        manager
+            .record_control_status(ControlCommandIdentifiers::EarDetectionConfig, 0x02)
+            .await;
+        assert!(manager.is_worn().await);
     }
 
     /// Apple Support 108764: with Automatic Ear Detection off, all audio plays
